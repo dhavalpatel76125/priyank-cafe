@@ -6,7 +6,8 @@
 <meta name="theme-color" content="#ffcb24">
 <title>Planet Yumm · Stall Dashboard</title>
 <!-- The project record. Add confirmed details here. All stored money is in integer paise.
-     Transactions have stable unique IDs. Browser changes are saved separately on this device. -->
+     Transactions have stable unique IDs. Opened from server.js, records live in data/db.json and
+     this block is only the starting menu. Opened as a file, changes stay in this browser. -->
 <script type="application/json" id="project">
 {
   "version": 1,
@@ -710,7 +711,7 @@ input[type=checkbox]{width:17px;min-height:0;height:17px;accent-color:var(--ink)
   <a href="#dashboard" class="brand" aria-label="Planet Yumm home"><img id="logo" alt="Planet Yumm"></a>
   <nav class="nav" aria-label="Main" id="navigation"></nav>
   <div class="head-actions">
-    <button id="saved" class="saved" data-action="storage" title="Local storage and backups" aria-label="Local storage and backups"></button>
+    <button id="saved" class="saved" data-action="storage" title="Storage and backups" aria-label="Storage and backups"></button>
     <button class="btn red" data-action="entry" id="add-entry">Add Entry</button>
   </div>
 </div></header>
@@ -1087,20 +1088,35 @@ function mergeProject(old,local,incoming){
     return next;
   }
   function mergeRows(which){
-    const rows=copy(local[which]??[]),previous=old[which]??[],now=incoming[which]??[];
+    const mine=local[which]??[],previous=old[which]??[],now=incoming[which]??[],rows=[];
     for(const fresh of now){
-      const prev=previous.find(r=>r.id===fresh.id);
-      const at=rows.findIndex(r=>r.id===fresh.id);
-      if(!prev&&at===-1)rows.push(fresh);
-      if(prev&&at!==-1)rows[at]=fields(prev,rows[at],fresh);
+      const prev=previous.find(r=>r.id===fresh.id),saved=mine.find(r=>r.id===fresh.id);
+      if(saved)rows.push(!prev?saved:same(saved,prev)?fresh:same(fresh,prev)?saved:fields(prev,saved,fresh));
+      else if(!prev)rows.push(fresh);
     }
-    return rows.filter(r=>now.some(f=>f.id===r.id)||!previous.some(o=>same(r,o)));
+    return rows.concat(mine.filter(r=>!now.some(f=>f.id===r.id)&&!previous.some(o=>same(r,o))));
   }
-  return validate({version:1,event:fields(old.event,local.event,incoming.event),items:mergeRows('items'),entries:mergeRows('entries'),materials:mergeRows('materials')});
+  const items=mergeRows('items'),entries=mergeRows('entries'),materials=mergeRows('materials');
+  // One phone can delete a dish while another sells it. Keep the dish so the record stays valid.
+  for(const id of new Set([...entries,...materials].map(r=>r.item).filter(Boolean))){
+    if(!items.some(i=>i.id===id))items.push(...[incoming,local,old].flatMap(d=>d.items).filter(i=>i.id===id).slice(0,1));
+  }
+  if(!items.length)items.push(...local.items);
+  return validate(copy({version:1,event:fields(old.event,local.event,incoming.event),items,entries,materials}));
 }
 let db=copy(initial),storageError='',readOnlyStorage=false,lastWrite=null,toastTimer;
 let currentPage='',menuFilter='All',ledgerFilter='All',query='',dirtyPlan=false,unreadUpdate=false;
 let activeDish='',shoppingView=false;
+// Shared database (server.js). `shared` is the last copy that this device and the server agreed on.
+let hosted=location.protocol.startsWith('http'),shared={id:'',rev:0,data:null},link='connecting',syncing=false,pin='';
+const pinKey=storageKey+':pin';
+const links={
+  ok:['check','Synced','All phones using this link see the same records. A copy is also kept on this phone.'],
+  connecting:['disk','Connecting','Connecting to the stall database.'],
+  offline:['warn','Offline','No connection to the stall database. New entries are saved on this phone and will sync when it is back.'],
+  pin:['warn','Enter PIN','Enter the team PIN to share records with the other phones. Until then, entries stay on this phone.'],
+  failed:['warn','Not synced','The stall database did not accept these records. They are safe on this phone. Download a backup, then check the server window.']
+};
 const itemById = id=>db.items.find(i=>i.id===id);
 const entryById = id=>db.entries.find(e=>e.id===id);
 function notify(msg){
@@ -1110,18 +1126,22 @@ function notify(msg){
 }
 function status(){
   const err=storageError||unreadUpdate;
-  $('#saved').classList.toggle('issue',!!err);
-  $('#saved').innerHTML=icon(err?'warn':dirtyPlan?'edit':'check')+`<span class="saved-label">${err?'Check storage':dirtyPlan?'Unsaved menu':'Saved locally'}</span>`+icon('down');
+  const [mark,label]=err?['warn','Check storage']:dirtyPlan?['edit','Unsaved menu']:hosted?links[link]:['check','Saved locally'];
+  $('#saved').classList.toggle('issue',mark==='warn');
+  $('#saved').title=label+' · Storage and backups';
+  $('#saved').innerHTML=icon(mark)+`<span class="saved-label">${label}</span>`+icon('down');
   $('#status').hidden=!err;
   $('#status').innerHTML=err?esc(storageError||'Another tab made changes. Back up unsaved work here, then reload to see the latest records.')+' <button data-action="storage">Manage data</button>':'';
 }
 function storeData(){
   if(!readOnlyStorage&&!unreadUpdate){
     try{
-      if(localStorage.getItem(storageKey)!==lastWrite){
+      const now=localStorage.getItem(storageKey);
+      if(now!==lastWrite&&!hosted){
         unreadUpdate=true;
       }else{
-        const data=JSON.stringify({base:initial,data:db});
+        if(now&&now!==lastWrite)joinTab(now);
+        const data=JSON.stringify({base:initial,data:db,shared:hosted?shared:undefined});
         localStorage.setItem(storageKey,data);
         lastWrite=data;
         storageError='';
@@ -1137,8 +1157,9 @@ function startStorage(){
   try{
     lastWrite=localStorage.getItem(storageKey);
     if(lastWrite){
-      const {base,data}=JSON.parse(lastWrite);
+      const {base,data,shared:agreed}=JSON.parse(lastWrite);
       db=same(initial,base)?validate(data):mergeProject(validate(base),validate(data),initial);
+      if(hosted&&agreed?.id)shared=agreed;
     }
     storeData();
   }catch{
@@ -1156,10 +1177,97 @@ function commit(next,msg){
   const saved=storeData();
   render();
   if(msg)notify(saved?msg:'Changes are only in this tab. Please download a backup.');
+  sync();
   return true;
+}
+// Another tab on this phone saved first. Combine its records with the ones in this tab.
+function joinTab(text){
+  const {data,shared:theirs}=JSON.parse(text),known=theirs?.id&&theirs.id===shared.id;
+  const newer=known?theirs.rev>=shared.rev:theirs?.id&&!shared.id;
+  db=mergeProject(known?(newer?shared:theirs).data:initial,db,validate(data));
+  if(newer)shared=theirs;
+  lastWrite=text;
+}
+const busy=()=>modal.open||dirtyPlan||!!document.activeElement?.closest('#plan');
+// Draw new records without losing the cursor in the search box.
+function refresh(){
+  const from=document.activeElement,{action,id}=from?.dataset??{},caret=from?.selectionStart;
+  const key=from?.id?'#'+from.id:action?`[data-action="${action}"]`+(id?`[data-id="${id}"]`:''):'';
+  render();status();
+  const to=key&&$(key);
+  if(to&&to!==document.activeElement){
+    to.focus({preventScroll:true});
+    if(caret!=null)to.setSelectionRange?.(caret,caret);
+  }
+}
+function setLink(state){
+  if(link===state)return;
+  link=state;status();
+}
+async function api(method,body){
+  const stop=state=>{throw Object.assign(Error(state),{state})};
+  const res=await fetch('api/data'+(body?'':`?id=${shared.id}&rev=${shared.rev}`),{
+    method,cache:'no-store',signal:AbortSignal.timeout?.(10000),
+    headers:{'x-stall-pin':encodeURIComponent(pin),...(body&&{'content-type':'application/json'})},body:body&&JSON.stringify(body)
+  }).catch(()=>stop('offline'));
+  if(res.status===401)stop('pin');
+  if(res.status>=500)stop('offline');
+  if(!res.headers.get('content-type')?.includes('json'))stop(shared.id?'offline':'none');
+  if(!res.ok&&res.status!==409)stop('failed');
+  return res.json().catch(()=>stop('offline'));
+}
+// Fetch newer records, combine them with edits made here, then send the result.
+async function sync(){
+  if(!hosted||syncing)return;
+  syncing=true;
+  try{
+    let reply=await api('GET');
+    for(let tries=0;tries<6;tries++){
+      if(reply.data){
+        if(busy())return; // Do not change a form that someone is filling in. The next check picks it up.
+        const before=db,fresh=validate(reply.data),known=reply.id===shared.id;
+        db=known&&same(db,shared.data)?fresh:mergeProject(known?shared.data:initial,db,fresh);
+        shared={id:reply.id,rev:reply.rev,data:copy(fresh)};
+        storeData();
+        if(!same(before,db))refresh();
+      }
+      if(same(db,shared.data))break;
+      const sent=copy(db);
+      reply=await api('PUT',{id:shared.id,rev:shared.rev,data:sent});
+      if(!reply.data){shared={id:reply.id,rev:reply.rev,data:sent};storeData()}
+    }
+    setLink('ok');
+  }catch(err){
+    if(err.state==='none'){hosted=false;status()} // Plain web hosting without server.js.
+    else setLink(err.state||'failed');
+    if(err.state==='pin'&&!busy())askPin();
+  }finally{syncing=false}
+}
+function askPin(){
+  showDialog('Team PIN',`<p class="help">Type the PIN shown in the stall server window. Each phone asks only once.</p>
+    ${field('PIN','pin','','required maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false"')}
+    ${formActions('Connect')}`,f=>{
+      pin=f.get('pin').trim();
+      try{localStorage.setItem(pinKey,pin)}catch{}
+      modal.close();sync();
+    });
+  if(pin)errorNote('That PIN did not work. Check it and try again.');
+}
+function startSync(){
+  if(!hosted)return;
+  try{pin=localStorage.getItem(pinKey)||''}catch{}
+  const check=()=>{if(!document.hidden&&link!=='pin')sync()};
+  setInterval(check,4000);
+  addEventListener('online',check);
+  document.addEventListener('visibilitychange',check);
+  sync();
 }
 addEventListener('storage',e=>{
   if(e.key!==storageKey||e.newValue===lastWrite)return;
+  if(hosted){
+    if(e.newValue&&!busy())try{joinTab(e.newValue);refresh()}catch{}
+    return;
+  }
   if(modal.open||dirtyPlan||storageError||!e.newValue){unreadUpdate=true;status();return}
   try{
     const {base,data}=JSON.parse(e.newValue);
@@ -1816,7 +1924,8 @@ function saveCSV(filename,fields,rows){
   download(filename,'\uFEFF'+[fields,...rows].map(row=>row.map(quote).join(',')).join('\r\n'),'text/csv;charset=utf-8');
 }
 function manageStorage(){
-  showDialog('Your stall data',`<p class="help">${storageError?esc(storageError):'Edits are saved in this browser on this device. Keep a backup before clearing browser data, moving the HTML or changing devices.'}</p>
+  showDialog('Your stall data',`<p class="help">${storageError?esc(storageError):hosted?links[link][2]:'Edits are saved in this browser on this device. Keep a backup before clearing browser data, moving the HTML or changing devices.'}</p>
+    ${hosted&&link==='pin'?`<button class="btn red" type="button" data-action="pin">Enter PIN</button>`:''}
     <div class="hint">${db.items.length} menu items · ${db.materials.length} materials · ${db.entries.length} ledger entries</div>
     <button class="file-btn" type="button" data-action="backup">${icon('download')}<span>Download backup<small>Event details, menu, materials and ledger as JSON</small></span></button>
     <button class="file-btn" type="button" data-action="restore">${icon('upload')}<span>Restore backup<small>Review a saved JSON file before replacing data</small></span></button>
@@ -1831,7 +1940,7 @@ $('#restore-file').onchange=async e=>{
     if(file.size>12000000)throw Error();
     const next=validate(JSON.parse(await file.text()));
     showDialog('Restore backup?',`<div class="hint break">${esc(next.event.name)} · ${next.items.length} dishes · ${next.materials.length} materials · ${next.entries.length} entries</div>
-      <p class="help">This will replace the event, menu, materials and ledger currently saved in this browser. Keep a backup of your current data first.</p>
+      <p class="help">This will replace the event, menu, materials and ledger ${hosted?'on every phone that shares this database':'currently saved in this browser'}. ${hosted?'Sales that other phones added in the last few seconds are kept. ':''}Keep a backup of your current data first.</p>
       <button class="text-btn" type="button" data-action="backup">${icon('download')}Back up current data</button>
       ${formActions('Restore Backup')}`,()=>{
         readOnlyStorage=false;unreadUpdate=false;
@@ -1919,6 +2028,7 @@ document.addEventListener('click',e=>{
     case 'material':materialForm(id);break;
     case 'remove':confirmDelete(id);break;
     case 'storage':manageStorage();break;
+    case 'pin':askPin();break;
     case 'csv':exportCSV();break;
     case 'public-html':{
       const styles=Array.from(document.querySelectorAll('style'),s=>s.outerHTML).join('\n');
@@ -1941,6 +2051,7 @@ favicon.rel='icon';favicon.href=images.logo;document.head.appendChild(favicon);
 $('#add-entry').innerHTML=icon('plus')+'Add Entry';
 startStorage();
 route();
+startSync();
 </script>
 </body>
 </html>

@@ -1,0 +1,11 @@
+{
+  "name": "priyank-cafe",
+  "private": true,
+  "description": "Planet Yumm stall dashboard with a shared JSON database",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
