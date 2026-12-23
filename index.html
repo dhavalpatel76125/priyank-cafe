@@ -6,8 +6,8 @@
 <meta name="theme-color" content="#ffcb24">
 <title>Planet Yumm · Stall Dashboard</title>
 <!-- The project record. Add confirmed details here. All stored money is in integer paise.
-     Transactions have stable unique IDs. Opened from server.js, records live in data/db.json and
-     this block is only the starting menu. Opened as a file, changes stay in this browser. -->
+     Transactions have stable unique IDs. On Vercel or server.js, records live in one shared
+     database and this block is only the starting menu. Opened as a file, changes stay in this browser. -->
 <script type="application/json" id="project">
 {
   "version": 1,
@@ -1107,7 +1107,7 @@ function mergeProject(old,local,incoming){
 let db=copy(initial),storageError='',readOnlyStorage=false,lastWrite=null,toastTimer;
 let currentPage='',menuFilter='All',ledgerFilter='All',query='',dirtyPlan=false,unreadUpdate=false;
 let activeDish='',shoppingView=false;
-// Shared database (server.js). `shared` is the last copy that this device and the server agreed on.
+// Shared database (api/data.js on Vercel, or server.js). `shared` is the last copy that this device and the server agreed on.
 let hosted=location.protocol.startsWith('http'),shared={id:'',rev:0,data:null},link='connecting',syncing=false,pin='';
 const pinKey=storageKey+':pin';
 const links={
@@ -1115,7 +1115,8 @@ const links={
   connecting:['disk','Connecting','Connecting to the stall database.'],
   offline:['warn','Offline','No connection to the stall database. New entries are saved on this phone and will sync when it is back.'],
   pin:['warn','Enter PIN','Enter the team PIN to share records with the other phones. Until then, entries stay on this phone.'],
-  failed:['warn','Not synced','The stall database did not accept these records. They are safe on this phone. Download a backup, then check the server window.']
+  setup:['warn','Not shared','The shared database is not set up yet, so other phones cannot see these records. In Vercel, connect the Redis storage and set STALL_PIN (8 or more characters), then redeploy.'],
+  failed:['warn','Not synced','The stall database did not accept these records. They are safe on this phone. Download a backup, then check the server.']
 };
 const itemById = id=>db.items.find(i=>i.id===id);
 const entryById = id=>db.entries.find(e=>e.id===id);
@@ -1211,6 +1212,7 @@ async function api(method,body){
     headers:{'x-stall-pin':encodeURIComponent(pin),...(body&&{'content-type':'application/json'})},body:body&&JSON.stringify(body)
   }).catch(()=>stop('offline'));
   if(res.status===401)stop('pin');
+  if(res.status===501)stop('setup');
   if(res.status>=500)stop('offline');
   if(!res.headers.get('content-type')?.includes('json'))stop(shared.id?'offline':'none');
   if(!res.ok&&res.status!==409)stop('failed');
@@ -1223,6 +1225,7 @@ async function sync(){
   try{
     let reply=await api('GET');
     for(let tries=0;tries<6;tries++){
+      if(reply.empty)shared={id:'',rev:0,data:null}; // Nothing stored yet. The first phone sends its records.
       if(reply.data){
         if(busy())return; // Do not change a form that someone is filling in. The next check picks it up.
         const before=db,fresh=validate(reply.data),known=reply.id===shared.id;
@@ -1234,17 +1237,17 @@ async function sync(){
       if(same(db,shared.data))break;
       const sent=copy(db);
       reply=await api('PUT',{id:shared.id,rev:shared.rev,data:sent});
-      if(!reply.data){shared={id:reply.id,rev:reply.rev,data:sent};storeData()}
+      if(!reply.data&&!reply.empty){shared={id:reply.id,rev:reply.rev,data:sent};storeData()}
     }
     setLink('ok');
   }catch(err){
-    if(err.state==='none'){hosted=false;status()} // Plain web hosting without server.js.
+    if(err.state==='none'){hosted=false;status()} // Plain web hosting without a database.
     else setLink(err.state||'failed');
     if(err.state==='pin'&&!busy())askPin();
   }finally{syncing=false}
 }
 function askPin(){
-  showDialog('Team PIN',`<p class="help">Type the PIN shown in the stall server window. Each phone asks only once.</p>
+  showDialog('Team PIN',`<p class="help">Type your team PIN. Each phone asks only once.</p>
     ${field('PIN','pin','','required maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false"')}
     ${formActions('Connect')}`,f=>{
       pin=f.get('pin').trim();

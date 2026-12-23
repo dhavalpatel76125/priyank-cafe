@@ -1,11 +1,13 @@
 'use strict';
 // Planet Yumm stall server: serves index.html and keeps all records in data/db.json.
 // No packages to install. Start it with: node server.js
+// The Vercel site does not use this file, it uses api/data.js.
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
+const { problem, pinMatches, send, hourName, newId } = require('./lib/records');
 
 const PORT = Number(process.env.PORT ?? 3000);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -18,24 +20,10 @@ const MAX_BODY = 12_000_000;
 
 let store; // {id, rev, data}. rev goes up on every save, id changes only if db.json is created again.
 
-function problem(d) {
-  if (d?.version !== 1 || typeof d.event?.name !== 'string') return 'Not a Planet Yumm record file.';
-  const ids = new Set();
-  for (const list of ['items', 'entries', 'materials']) {
-    if (!Array.isArray(d[list])) return `Missing list: ${list}.`;
-    for (const row of d[list]) {
-      if (typeof row?.id !== 'string' || !/^[\w-]{1,64}$/.test(row.id) || ids.has(row.id)) return `Bad or repeated ID in ${list}.`;
-      ids.add(row.id);
-    }
-  }
-  return d.items.length ? '' : 'Keep at least one dish on the menu.';
-}
-
 function save(next) {
   // Keep one copy per hour, in the same format that "Restore backup" reads.
   if (store) {
-    const hour = new Date().toLocaleString('sv-SE').slice(0, 13).replace(' ', '_');
-    const copy = path.join(backupDir, `${hour}h.json`);
+    const copy = path.join(backupDir, `${hourName()}.json`);
     if (!fs.existsSync(copy)) fs.writeFileSync(copy, JSON.stringify(store.data, null, 2));
   }
   // Write to a second file and swap, so a power cut cannot leave a half-written database.
@@ -61,7 +49,7 @@ function load() {
   } else {
     // First run: start from the menu written inside index.html.
     const block = fs.readFileSync(pageFile, 'utf8').match(/<script type="application\/json" id="project">([\s\S]*?)<\/script>/);
-    save({ id: crypto.randomBytes(8).toString('hex'), rev: 1, data: JSON.parse(block[1]) });
+    save({ id: newId(), rev: 1, data: JSON.parse(block[1]) });
   }
 }
 
@@ -72,21 +60,6 @@ function loadPin() {
   const pin = Array.from({ length: 8 }, () => letters[crypto.randomInt(letters.length)]).join('');
   fs.writeFileSync(pinFile, pin + '\n');
   return pin;
-}
-
-const hash = s => crypto.createHash('sha256').update(s.trim().toLowerCase()).digest();
-
-function pinMatches(req) {
-  try {
-    return crypto.timingSafeEqual(hash(decodeURIComponent(req.headers['x-stall-pin'] || '')), pinHash);
-  } catch {
-    return false;
-  }
-}
-
-function send(res, code, body) {
-  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-  res.end(JSON.stringify(body));
 }
 
 async function readBody(req) {
@@ -101,7 +74,7 @@ async function readBody(req) {
 }
 
 async function api(req, res, url) {
-  if (!pinMatches(req)) return send(res, 401, { error: 'Wrong PIN.' });
+  if (!pinMatches(req, pin)) return send(res, 401, { error: 'Wrong PIN.' });
   if (req.method === 'GET') {
     const current = url.searchParams.get('id') === store.id && url.searchParams.get('rev') === String(store.rev);
     return send(res, 200, current ? { id: store.id, rev: store.rev } : store);
@@ -130,7 +103,7 @@ async function page(req, res) {
 }
 
 load();
-const pin = loadPin(), pinHash = hash(pin);
+const pin = loadPin();
 
 // Only these two addresses are served. The data folder is never reachable from a browser.
 const server = http.createServer(async (req, res) => {
