@@ -5,21 +5,22 @@ All phones share one JSON database.
 
 ## Online (Vercel)
 
-Vercel cannot keep a `db.json` file, so `api/data.js` stores the same JSON in a free Upstash Redis
-database. Set it up once in the Vercel project:
+All records are in one private file, `db.json`, in the project's Vercel Blob storage. Set it up once:
 
-1. **Storage** > **Create Database** > **Upstash for Redis**. Choose the Mumbai region and the free plan,
-   then connect it to this project.
-2. **Settings** > **Environment Variables**: add `STALL_PIN` with 8 or more characters. This is the team PIN.
-3. **Deployments** > open the latest one > **Redeploy**.
+1. In the Vercel project open **Storage** > **Create Storage** > **Blob**, choose **Private** and create it.
+2. Push the code, or use **Deployments** > **Redeploy** if it is already there.
+3. Open the site. The first phone chooses the team PIN, every other phone types it once.
 
-Each phone asks for the PIN once. A copy is kept for every hour in which something changed, for 30 days,
-under `planet-yumm:backup:...` in the Upstash data browser. Save one as a `.json` file to load it with
+To see the PIN again, tap **Synced** on a connected phone, or open `db.json` under Storage in Vercel.
+The `backups` folder there has a copy for every hour in which something changed. Load one with
 Data & Backups > Restore backup.
+
+The free plan allows about 2,000 saves a month (one sale is one save). Above that Vercel locks the storage
+for up to 30 days. Phones keep their own copy meanwhile.
 
 ## On your own computer
 
-Needs Node.js 18 or newer. There is nothing to install.
+Needs Node.js 22 or newer. There is nothing to install.
 
 ```
 node server.js

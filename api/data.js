@@ -1,63 +1,100 @@
 'use strict';
-// Shared database for the Vercel site. Vercel cannot keep a db.json file, so the same JSON is
-// stored in an Upstash Redis database that is connected to the project.
-const { problem, pinMatches, send, hourName, newId } = require('../lib/records');
+// Shared database for the Vercel site: one private file, db.json, in the project's Vercel Blob storage.
+// It holds {id, rev, saved, pin, data}. The first phone chooses the team PIN and sends its records.
+const { get, put } = require('@vercel/blob');
+const { getCache } = require('@vercel/functions');
+const { problem, pinFrom, pinMatches, send, hourName, newId } = require('../lib/records');
 
-const KEY = 'planet-yumm';
+const FILE = 'db.json';
+const MIN_PIN = 6;
 
-async function redis(...command) {
-  const res = await fetch(process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL, {
-    method: 'POST',
-    headers: { authorization: 'Bearer ' + (process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN) },
-    body: JSON.stringify(command.map(String)),
-    signal: AbortSignal.timeout(8000)
-  });
-  const reply = await res.json();
-  if (reply.error) throw Error(reply.error);
-  return reply.result;
+// Phones check every 4 seconds, but the free plan allows only 10,000 file reads a month. So everything
+// except the records is also kept in Vercel's cache, and db.json is read only when something changed.
+// An old cached copy does no harm: saving compares the etag, and any difference reads the file again.
+const cache = getCache({ namespace: 'planet-yumm' });
+let recent = { until: 0 };
+
+async function remember({ id, rev, saved, pin }, etag) {
+  const head = { id, rev, saved, pin, etag };
+  recent = { head, until: Date.now() + 15_000 };
+  await cache.set('head', head, { ttl: 300 }).catch(() => {});
+  return head;
 }
 
-// Save only if nobody else saved since this phone last read, and keep one copy per hour for 30 days.
-// Redis runs the whole script as one step, so two phones can never overwrite each other.
-const SAVE = `
-local now = redis.call('HMGET', KEYS[1], 'id', 'rev', 'data')
-if (now[1] or '') ~= ARGV[1] or (now[2] or '0') ~= ARGV[2] then return 0 end
-if now[3] then redis.call('SET', KEYS[2], now[3], 'NX', 'EX', 2592000) end
-redis.call('HMSET', KEYS[1], 'id', ARGV[3], 'rev', ARGV[4], 'data', ARGV[5])
-return 1`;
+async function readFile() {
+  const file = await get(FILE, { access: 'private', useCache: false, abortSignal: AbortSignal.timeout(8000) });
+  if (!file) {
+    recent = { until: 0 };
+    await cache.delete('head').catch(() => {});
+    return null;
+  }
+  const store = JSON.parse(await new Response(file.stream).text());
+  return { ...await remember(store, file.blob.etag.replace(/^W\//, '')), data: store.data };
+}
 
 async function latest() {
-  const [id, rev, data] = await redis('HMGET', KEY, 'id', 'rev', 'data');
-  return id ? { id, rev: Number(rev), data: JSON.parse(data) } : { empty: true };
+  return await cache.get('head').catch(() => null) || (Date.now() < recent.until && recent.head) || readFile();
+}
+
+const sameCopy = (a, b) => a.id === b.id && Number(a.rev) === b.rev;
+const records = store => store ? { id: store.id, rev: store.rev, data: store.data } : { empty: true };
+const writeFile = (name, value, options) =>
+  put(name, JSON.stringify(value, null, 2), { access: 'private', contentType: 'application/json', abortSignal: AbortSignal.timeout(8000), ...options });
+
+async function wrongPin(res) {
+  await new Promise(done => setTimeout(done, 1000)); // Makes guessing slow.
+  send(res, 401, { error: 'Wrong PIN.' });
 }
 
 async function handle(req, res) {
-  const pin = (process.env.STALL_PIN || '').trim();
-  const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-  if (!url || pin.length < 8) {
-    return send(res, 501, { error: `Not set up: ${[!url && 'connect the Redis storage', pin.length < 8 && 'set STALL_PIN (8 or more characters)'].filter(Boolean).join(', ')}.` });
+  if (!process.env.BLOB_STORE_ID && !process.env.BLOB_READ_WRITE_TOKEN) {
+    return send(res, 501, { error: 'Not set up: connect a private Blob storage to this project, then redeploy.' });
   }
-  if (!pinMatches(req, pin)) return send(res, 401, { error: 'Wrong PIN.' });
+  if (!['GET', 'PUT'].includes(req.method)) return send(res, 405, { error: 'Use GET or PUT.' });
 
-  if (req.method === 'GET') {
-    const asked = new URL(req.url, 'http://stall').searchParams;
-    const [id, rev] = await redis('HMGET', KEY, 'id', 'rev');
-    if (id && asked.get('id') === id && asked.get('rev') === rev) return send(res, 200, { id, rev: Number(rev) });
-    return send(res, 200, id ? await latest() : { empty: true });
+  let store = await latest();
+  if (store && !pinMatches(req, store.pin)) return wrongPin(res);
+
+  let asked = Object.fromEntries(new URL(req.url, 'http://stall').searchParams);
+  if (req.method === 'PUT') {
+    try { asked = req.body; } catch { asked = null; } // Vercel throws here when the JSON is broken.
+    if (!asked || typeof asked.id !== 'string' || !Number.isInteger(asked.rev)) return send(res, 400, { error: 'Not valid JSON.' });
+    const issue = problem(asked.data);
+    if (issue) return send(res, 400, { error: issue });
   }
-  if (req.method !== 'PUT') return send(res, 405, { error: 'Use GET or PUT.' });
+  if (store && !sameCopy(asked, store)) {
+    store = await readFile();
+    if (store && !pinMatches(req, store.pin)) return wrongPin(res);
+  }
+  const current = store ? sameCopy(asked, store) : !asked.id;
 
-  let body;
-  try { body = req.body; } catch { /* Vercel throws here when the JSON is broken. */ }
-  if (!body || typeof body.id !== 'string' || !Number.isInteger(body.rev)) return send(res, 400, { error: 'Not valid JSON.' });
-  const issue = problem(body.data);
-  if (issue) return send(res, 400, { error: issue });
-
-  const next = { id: body.id || newId(), rev: body.rev + 1 };
-  const saved = await redis('EVAL', SAVE, 2, KEY, `${KEY}:backup:${hourName()}`, body.id, body.rev, next.id, next.rev, JSON.stringify(body.data));
+  if (req.method === 'GET') return send(res, 200, store && current ? { id: store.id, rev: store.rev } : records(store));
   // Another phone saved first. Send its copy back, the page combines both and tries again.
-  if (saved === 1) send(res, 200, next);
-  else send(res, 409, await latest());
+  if (!current) return send(res, 409, records(store));
+  if (!store && pinFrom(req).length < MIN_PIN) return send(res, 400, { error: `Choose a PIN with ${MIN_PIN} or more characters.` });
+
+  const next = {
+    id: store?.id || newId(),
+    rev: (store?.rev || 0) + 1,
+    saved: new Date().toISOString(),
+    pin: store?.pin || pinFrom(req),
+    data: asked.data
+  };
+  try {
+    // First save in a new hour: keep a copy of how the last hour ended, ready for "Restore backup".
+    if (store && hourName(store.saved) !== hourName(next.saved)) {
+      const { data } = store.data ? store : await readFile();
+      await writeFile(`backups/${hourName(store.saved)}.json`, data, { allowOverwrite: true });
+    }
+    const { etag } = await writeFile(FILE, next, store ? { allowOverwrite: true, ifMatch: store.etag } : {});
+    await remember(next, etag);
+  } catch (err) {
+    const now = await readFile();
+    if (store ? now && sameCopy(store, now) : !now) throw err; // Not a second phone, saving really failed.
+    if (now && !pinMatches(req, now.pin)) return wrongPin(res);
+    return send(res, 409, records(now));
+  }
+  send(res, 200, { id: next.id, rev: next.rev });
 }
 
 module.exports = async (req, res) => {
@@ -65,6 +102,6 @@ module.exports = async (req, res) => {
     await handle(req, res);
   } catch (err) {
     console.error(err);
-    if (!res.headersSent) send(res, 500, { error: 'The database could not be reached.' });
+    if (!res.headersSent) send(res, 500, { error: 'The records could not be read or saved.' });
   }
 };

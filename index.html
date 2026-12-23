@@ -1115,7 +1115,8 @@ const links={
   connecting:['disk','Connecting','Connecting to the stall database.'],
   offline:['warn','Offline','No connection to the stall database. New entries are saved on this phone and will sync when it is back.'],
   pin:['warn','Enter PIN','Enter the team PIN to share records with the other phones. Until then, entries stay on this phone.'],
-  setup:['warn','Not shared','The shared database is not set up yet, so other phones cannot see these records. In Vercel, connect the Redis storage and set STALL_PIN (8 or more characters), then redeploy.'],
+  newpin:['warn','Create PIN','Choose the team PIN to start sharing records. Until then, entries stay on this phone.'],
+  setup:['warn','Not shared','Sharing is not switched on yet, so other phones cannot see these records. In Vercel, open this project, then Storage, create a private Blob storage and redeploy.'],
   failed:['warn','Not synced','The stall database did not accept these records. They are safe on this phone. Download a backup, then check the server.']
 };
 const itemById = id=>db.items.find(i=>i.id===id);
@@ -1205,8 +1206,8 @@ function setLink(state){
   if(link===state)return;
   link=state;status();
 }
+const stop=state=>{throw Object.assign(Error(state),{state})};
 async function api(method,body){
-  const stop=state=>{throw Object.assign(Error(state),{state})};
   const res=await fetch('api/data'+(body?'':`?id=${shared.id}&rev=${shared.rev}`),{
     method,cache:'no-store',signal:AbortSignal.timeout?.(10000),
     headers:{'x-stall-pin':encodeURIComponent(pin),...(body&&{'content-type':'application/json'})},body:body&&JSON.stringify(body)
@@ -1225,7 +1226,10 @@ async function sync(){
   try{
     let reply=await api('GET');
     for(let tries=0;tries<6;tries++){
-      if(reply.empty)shared={id:'',rev:0,data:null}; // Nothing stored yet. The first phone sends its records.
+      if(reply.empty){ // Nothing stored yet. The first phone chooses the PIN and sends its records.
+        shared={id:'',rev:0,data:null};
+        if(pin.length<6)stop('newpin');
+      }
       if(reply.data){
         if(busy())return; // Do not change a form that someone is filling in. The next check picks it up.
         const before=db,fresh=validate(reply.data),known=reply.id===shared.id;
@@ -1243,23 +1247,24 @@ async function sync(){
   }catch(err){
     if(err.state==='none'){hosted=false;status()} // Plain web hosting without a database.
     else setLink(err.state||'failed');
-    if(err.state==='pin'&&!busy())askPin();
+    if(['pin','newpin'].includes(err.state)&&!busy())askPin();
   }finally{syncing=false}
 }
 function askPin(){
-  showDialog('Team PIN',`<p class="help">Type your team PIN. Each phone asks only once.</p>
-    ${field('PIN','pin','','required maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false"')}
-    ${formActions('Connect')}`,f=>{
+  const create=link==='newpin';
+  showDialog(create?'Create team PIN':'Team PIN',`<p class="help">${create?'Choose a PIN with 6 or more letters or numbers. Your other phones type the same PIN once to see these records.':'Type your team PIN. Each phone asks only once.'}</p>
+    ${field('PIN','pin','',`required ${create?'minlength="6" ':''}maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false"`)}
+    ${formActions(create?'Create PIN':'Connect')}`,f=>{
       pin=f.get('pin').trim();
       try{localStorage.setItem(pinKey,pin)}catch{}
       modal.close();sync();
     });
-  if(pin)errorNote('That PIN did not work. Check it and try again.');
+  if(pin&&!create)errorNote('That PIN did not work. Check it and try again.');
 }
 function startSync(){
   if(!hosted)return;
   try{pin=localStorage.getItem(pinKey)||''}catch{}
-  const check=()=>{if(!document.hidden&&link!=='pin')sync()};
+  const check=()=>{if(!document.hidden&&!['pin','newpin'].includes(link))sync()};
   setInterval(check,4000);
   addEventListener('online',check);
   document.addEventListener('visibilitychange',check);
@@ -1928,7 +1933,8 @@ function saveCSV(filename,fields,rows){
 }
 function manageStorage(){
   showDialog('Your stall data',`<p class="help">${storageError?esc(storageError):hosted?links[link][2]:'Edits are saved in this browser on this device. Keep a backup before clearing browser data, moving the HTML or changing devices.'}</p>
-    ${hosted&&link==='pin'?`<button class="btn red" type="button" data-action="pin">Enter PIN</button>`:''}
+    ${hosted&&['pin','newpin'].includes(link)?`<button class="btn red" type="button" data-action="pin">${links[link][1]}</button>`:''}
+    ${hosted&&link==='ok'?`<p class="help">Team PIN for your other phones: <b class="break">${esc(pin)}</b></p>`:''}
     <div class="hint">${db.items.length} menu items · ${db.materials.length} materials · ${db.entries.length} ledger entries</div>
     <button class="file-btn" type="button" data-action="backup">${icon('download')}<span>Download backup<small>Event details, menu, materials and ledger as JSON</small></span></button>
     <button class="file-btn" type="button" data-action="restore">${icon('upload')}<span>Restore backup<small>Review a saved JSON file before replacing data</small></span></button>
